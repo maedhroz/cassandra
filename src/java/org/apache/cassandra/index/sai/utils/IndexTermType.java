@@ -620,8 +620,8 @@ public class IndexTermType
         // Expression, so it is correct to compare with the base/unwrapped type
         else if (isLong() || isBigDecimal() || isBigInteger())
             return indexType.unwrap().compare(requestedValue, columnValue);
-        // Override comparisons for frozen collections and composite types (map entries)
-        else if (isComposite() || isFrozen())
+        // Override comparison for composite types (map entries)
+        else if (isComposite())
             return FastByteOperations.compareUnsigned(requestedValue, columnValue);
 
         // Reversed types are treated as such by Expression here, so we cannot blindly compare with the unwrapped type.
