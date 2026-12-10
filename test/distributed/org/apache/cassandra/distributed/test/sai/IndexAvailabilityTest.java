@@ -19,12 +19,17 @@
 package org.apache.cassandra.distributed.test.sai;
 
 import java.net.InetAddress;
+import java.time.LocalDate;
+import java.time.ZoneOffset;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.Callable;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.TimeUnit;
 
 import com.google.common.base.Objects;
@@ -32,9 +37,12 @@ import com.google.common.base.Objects;
 import net.bytebuddy.ByteBuddy;
 import net.bytebuddy.dynamic.loading.ClassLoadingStrategy;
 import net.bytebuddy.implementation.MethodDelegation;
+import net.bytebuddy.implementation.bind.annotation.SuperCall;
 
 import org.junit.Test;
 
+import org.apache.cassandra.cql3.QueryProcessor;
+import org.apache.cassandra.cql3.UntypedResultSet;
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
 import org.apache.cassandra.distributed.api.IInvokableInstance;
@@ -46,6 +54,7 @@ import org.apache.cassandra.index.SecondaryIndexManager;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.schema.KeyspaceMetadata;
 import org.apache.cassandra.schema.Schema;
+import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.schema.SystemDistributedKeyspace;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.tcm.ClusterMetadata;
@@ -526,6 +535,99 @@ public class IndexAvailabilityTest extends TestBaseImpl
         }
     }
 
+    // system_distributed uses RF max(3, default_keyspace_rf), so QUORUM needs two replicas. On a single node,
+    // updateIndexStatus fails at QUORUM and falls back to ONE with a warning, while recordIndexEvent has no fallback and
+    // throws, so no event is written for any status change. This needs a dtest: CQLTester lowers the RF of
+    // system_distributed to 1, which hides the problem.
+    @Test
+    public void singleNodeClusterRecordsIndexEvents() throws Exception
+    {
+        try (Cluster cluster = init(Cluster.build(1)
+                                           .withConfig(config -> config.with(GOSSIP).with(NETWORK))
+                                           .start()))
+        {
+            String ks = "single_node_events_ks";
+            String cf = "cf1";
+            String index = "cf1_single_node_idx";
+
+            cluster.schemaChange(String.format(CREATE_KEYSPACE, ks, 1));
+            cluster.schemaChange(String.format(CREATE_TABLE, ks, cf));
+            cluster.schemaChange(String.format(CREATE_INDEX, index, ks, cf, "v1"));
+            waitForIndexQueryable(cluster, ks);
+
+            IInvokableInstance node = cluster.get(1);
+            int statusRows = node.callOnInstance(() -> QueryProcessor.executeInternal(String.format("SELECT status FROM %s.%s WHERE node_id = ? AND keyspace_name = ? AND index_name = ?",
+                                                                                                   SchemaConstants.DISTRIBUTED_KEYSPACE_NAME,
+                                                                                                   SystemDistributedKeyspace.INDEX_BUILD_STATUS),
+                                                                                     ClusterMetadata.current().myNodeId().id(), ks, index).size());
+            assertEquals("Precondition: the status row should be written through the ONE fallback", 1, statusRows);
+
+            long events = node.callOnInstance(() -> {
+                UntypedResultSet rows = QueryProcessor.executeInternal(String.format("SELECT index_name FROM %s.%s WHERE date = ?",
+                                                                                     SchemaConstants.DISTRIBUTED_KEYSPACE_NAME,
+                                                                                     SystemDistributedKeyspace.INDEX_EVENTS),
+                                                                       LocalDate.now(ZoneOffset.UTC).toString());
+                long count = 0;
+                for (UntypedResultSet.Row row : rows)
+                    if (row.getString("index_name").equals(ks + '.' + index))
+                        count++;
+                return count;
+            });
+            List<String> failures = node.logs().grep("Unable to propagate index status").getResult();
+
+            assertTrue("A single-node cluster wrote " + events + " index events for a new index. Propagation failures logged: " + failures.size(),
+                       events > 0);
+        }
+    }
+
+    // getIndexStatus is synchronized and calls pollIndexEvents when a peer's status is UNKNOWN. The poll runs a full
+    // QUORUM scan of index_build_status and an events query while holding the IndexStatusManager monitor. Coordinators
+    // reach it through ReplicaPlans.candidatesForRead -> filterForQuery for each replica plan a range read builds. When
+    // the status has no row in the table, the poll can't fill it in, so every lookup repeats the scan.
+    @Test
+    public void indexQueryDoesNotIssueDistributedReads() throws Exception
+    {
+        // The background poller is disabled so that every poll in this test comes from the query path.
+        try (Cluster cluster = init(Cluster.build(3)
+                                           .withConfig(config -> config.with(GOSSIP).with(NETWORK)
+                                                                       .set("index_status_poll_interval_in_seconds", "0"))
+                                           .withInstanceInitializer(QueryPathReadProbe::install)
+                                           .start()))
+        {
+            String ks = "query_path_ks";
+            String cf = "cf1";
+            String index = "cf1_query_path_idx";
+
+            cluster.schemaChange(String.format(CREATE_KEYSPACE, ks, 3));
+            cluster.schemaChange(String.format(CREATE_TABLE, ks, cf));
+            cluster.schemaChange(String.format(CREATE_INDEX, index, ks, cf, "v1"));
+            waitForIndexQueryable(cluster, ks);
+            cluster.coordinator(1).execute(String.format("INSERT INTO %s.%s (pk, v1, v2) VALUES ('0', 0, '0')", ks, cf), ConsistencyLevel.ALL);
+
+            // Simulate a peer status that has no row in index_build_status, e.g. one that has not changed since the switch to tables.
+            int node2 = cluster.get(2).callOnInstance(() -> ClusterMetadata.current().myNodeId().id());
+            cluster.get(1).runOnInstance(() -> {
+                QueryProcessor.execute(String.format("DELETE FROM %s.%s WHERE node_id = ? AND keyspace_name = ? AND index_name = ?",
+                                                     SchemaConstants.DISTRIBUTED_KEYSPACE_NAME, SystemDistributedKeyspace.INDEX_BUILD_STATUS),
+                                       org.apache.cassandra.db.ConsistencyLevel.ALL, node2, ks, index);
+                synchronized (IndexStatusManager.instance)
+                {
+                    Map<String, Index.Status> statuses = IndexStatusManager.instance.peerIndexStatus.get(new NodeId(node2));
+                    if (statuses != null)
+                        statuses.remove(ks + '.' + index);
+                }
+                QueryPathReadProbe.RECORDS.clear();
+            });
+
+            for (int i = 0; i < 5; i++)
+                cluster.coordinator(1).execute(String.format("SELECT pk FROM %s.%s WHERE v1 = 0", ks, cf), ConsistencyLevel.ONE);
+
+            List<String> reads = cluster.get(1).callOnInstance(() -> new ArrayList<>(QueryPathReadProbe.RECORDS));
+            assertTrue("5 SAI queries issued " + reads.size() + " distributed reads of system_distributed from the query path: " + reads,
+                       reads.isEmpty());
+        }
+    }
+
     public static class MixedMajorVersionHelper
     {
         @SuppressWarnings({ "unused", "resource" })
@@ -563,6 +665,53 @@ public class IndexAvailabilityTest extends TestBaseImpl
         public static String getReleaseVersionString()
         {
             return "5.0.2";
+        }
+    }
+
+    public static class QueryPathReadProbe
+    {
+        public static final ConcurrentLinkedQueue<String> RECORDS = new ConcurrentLinkedQueue<>();
+
+        @SuppressWarnings({ "unused", "resource" })
+        static void install(ClassLoader loader, int node)
+        {
+            new ByteBuddy().rebase(SystemDistributedKeyspace.class)
+                           .method(named("allIndexStatuses")).intercept(MethodDelegation.to(AllIndexStatuses.class))
+                           .method(named("queryIndexEvents")).intercept(MethodDelegation.to(QueryIndexEvents.class))
+                           .make()
+                           .load(loader, ClassLoadingStrategy.Default.INJECTION);
+        }
+
+        static void recordIfOnQueryPath(String method)
+        {
+            for (StackTraceElement frame : Thread.currentThread().getStackTrace())
+            {
+                if (frame.getClassName().equals("org.apache.cassandra.locator.ReplicaPlans") || frame.getMethodName().equals("checkQueryability"))
+                {
+                    RECORDS.add(method + "|lock=" + Thread.holdsLock(IndexStatusManager.instance) + "|thread=" + Thread.currentThread().getName());
+                    return;
+                }
+            }
+        }
+
+        public static class AllIndexStatuses
+        {
+            @SuppressWarnings("unused")
+            public static Map<NodeId, Map<String, Index.Status>> allIndexStatuses(@SuperCall Callable<Map<NodeId, Map<String, Index.Status>>> zuper) throws Exception
+            {
+                recordIfOnQueryPath("allIndexStatuses");
+                return zuper.call();
+            }
+        }
+
+        public static class QueryIndexEvents
+        {
+            @SuppressWarnings("unused")
+            public static UntypedResultSet queryIndexEvents(String date, long sinceTimestampMillis, @SuperCall Callable<UntypedResultSet> zuper) throws Exception
+            {
+                recordIfOnQueryPath("queryIndexEvents");
+                return zuper.call();
+            }
         }
     }
 }
