@@ -19,14 +19,13 @@
 package org.apache.cassandra.distributed.test.sai;
 
 import java.net.InetAddress;
-import java.time.LocalDate;
-import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
@@ -56,6 +55,7 @@ import org.apache.cassandra.schema.KeyspaceMetadata;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.schema.SystemDistributedKeyspace;
+import org.apache.cassandra.schema.SystemDistributedKeyspace.NodeIndexStatuses;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.membership.NodeId;
@@ -535,18 +535,17 @@ public class IndexAvailabilityTest extends TestBaseImpl
         }
     }
 
-    // system_distributed uses RF max(3, default_keyspace_rf), so QUORUM needs two replicas. On a single node,
-    // updateIndexStatus fails at QUORUM and falls back to ONE with a warning, while recordIndexEvent has no fallback and
-    // throws, so no event is written for any status change. This needs a dtest: CQLTester lowers the RF of
-    // system_distributed to 1, which hides the problem.
+    // system_distributed uses RF max(3, default_keyspace_rf), so QUORUM can't be met on a single node. Status writes
+    // fall back to ONE, so the row and its partition version must still be written. This needs a dtest: CQLTester lowers
+    // the RF of system_distributed to 1, which hides the QUORUM failure.
     @Test
-    public void singleNodeClusterRecordsIndexEvents() throws Exception
+    public void singleNodeClusterRecordsIndexStatus() throws Exception
     {
         try (Cluster cluster = init(Cluster.build(1)
                                            .withConfig(config -> config.with(GOSSIP).with(NETWORK))
                                            .start()))
         {
-            String ks = "single_node_events_ks";
+            String ks = "single_node_status_ks";
             String cf = "cf1";
             String index = "cf1_single_node_idx";
 
@@ -556,41 +555,32 @@ public class IndexAvailabilityTest extends TestBaseImpl
             waitForIndexQueryable(cluster, ks);
 
             IInvokableInstance node = cluster.get(1);
-            int statusRows = node.callOnInstance(() -> QueryProcessor.executeInternal(String.format("SELECT status FROM %s.%s WHERE node_id = ? AND keyspace_name = ? AND index_name = ?",
-                                                                                                   SchemaConstants.DISTRIBUTED_KEYSPACE_NAME,
-                                                                                                   SystemDistributedKeyspace.INDEX_BUILD_STATUS),
-                                                                                     ClusterMetadata.current().myNodeId().id(), ks, index).size());
-            assertEquals("Precondition: the status row should be written through the ONE fallback", 1, statusRows);
-
-            long events = node.callOnInstance(() -> {
-                UntypedResultSet rows = QueryProcessor.executeInternal(String.format("SELECT index_name FROM %s.%s WHERE date = ?",
+            // Status writes run on the propagation executor, so wait for the row rather than reading it once.
+            await().atMost(30, TimeUnit.SECONDS).until(() -> node.callOnInstance(() -> {
+                UntypedResultSet rows = QueryProcessor.executeInternal(String.format("SELECT status, version FROM %s.%s WHERE node_id = ? AND keyspace_name = ? AND index_name = ?",
                                                                                      SchemaConstants.DISTRIBUTED_KEYSPACE_NAME,
-                                                                                     SystemDistributedKeyspace.INDEX_EVENTS),
-                                                                       LocalDate.now(ZoneOffset.UTC).toString());
-                long count = 0;
-                for (UntypedResultSet.Row row : rows)
-                    if (row.getString("index_name").equals(ks + '.' + index))
-                        count++;
-                return count;
-            });
-            List<String> failures = node.logs().grep("Unable to propagate index status").getResult();
+                                                                                     SystemDistributedKeyspace.INDEX_BUILD_STATUS),
+                                                                       ClusterMetadata.current().myNodeId().id(), ks, index);
+                return !rows.isEmpty()
+                       && Index.Status.BUILD_SUCCEEDED.toString().equals(rows.one().getString("status"))
+                       && rows.one().has("version");
+            }));
 
-            assertTrue("A single-node cluster wrote " + events + " index events for a new index. Propagation failures logged: " + failures.size(),
-                       events > 0);
+            List<String> failures = node.logs().grep("Unable to write status").getResult();
+            assertTrue("Status writes failed on a single-node cluster: " + failures, failures.isEmpty());
         }
     }
 
-    // getIndexStatus is synchronized and calls pollIndexEvents when a peer's status is UNKNOWN. The poll runs a full
-    // QUORUM scan of index_build_status and an events query while holding the IndexStatusManager monitor. Coordinators
-    // reach it through ReplicaPlans.candidatesForRead -> filterForQuery for each replica plan a range read builds. When
-    // the status has no row in the table, the poll can't fill it in, so every lookup repeats the scan.
+    // An UNKNOWN peer status must not make the SAI query path read system_distributed. Coordinators reach status
+    // lookups through ReplicaPlans.candidatesForRead -> filterForQuery for each replica plan a range read builds, so a
+    // lookup that polled would repeat the reads on every query until the status had a row in the table.
     @Test
     public void indexQueryDoesNotIssueDistributedReads() throws Exception
     {
-        // The background poller is disabled so that every poll in this test comes from the query path.
+        // Background polls run on the propagation executor, so the probe only records reads made from the query path.
         try (Cluster cluster = init(Cluster.build(3)
                                            .withConfig(config -> config.with(GOSSIP).with(NETWORK)
-                                                                       .set("index_status_poll_interval_in_seconds", "0"))
+                                                                       .set("index_status_poll_interval_in_seconds", "1"))
                                            .withInstanceInitializer(QueryPathReadProbe::install)
                                            .start()))
         {
@@ -610,12 +600,11 @@ public class IndexAvailabilityTest extends TestBaseImpl
                 QueryProcessor.execute(String.format("DELETE FROM %s.%s WHERE node_id = ? AND keyspace_name = ? AND index_name = ?",
                                                      SchemaConstants.DISTRIBUTED_KEYSPACE_NAME, SystemDistributedKeyspace.INDEX_BUILD_STATUS),
                                        org.apache.cassandra.db.ConsistencyLevel.ALL, node2, ks, index);
-                synchronized (IndexStatusManager.instance)
-                {
-                    Map<String, Index.Status> statuses = IndexStatusManager.instance.peerIndexStatus.get(new NodeId(node2));
-                    if (statuses != null)
-                        statuses.remove(ks + '.' + index);
-                }
+                IndexStatusManager.instance.peerIndexStatus.computeIfPresent(new NodeId(node2), (id, statuses) -> {
+                    Map<String, Index.Status> remaining = new HashMap<>(statuses);
+                    remaining.remove(ks + '.' + index);
+                    return Collections.unmodifiableMap(remaining);
+                });
                 QueryPathReadProbe.RECORDS.clear();
             });
 
@@ -676,8 +665,9 @@ public class IndexAvailabilityTest extends TestBaseImpl
         static void install(ClassLoader loader, int node)
         {
             new ByteBuddy().rebase(SystemDistributedKeyspace.class)
-                           .method(named("allIndexStatuses")).intercept(MethodDelegation.to(AllIndexStatuses.class))
-                           .method(named("queryIndexEvents")).intercept(MethodDelegation.to(QueryIndexEvents.class))
+                           .method(named("readAllIndexStatuses")).intercept(MethodDelegation.to(ReadAllIndexStatuses.class))
+                           .method(named("readIndexStatusVersions")).intercept(MethodDelegation.to(ReadIndexStatusVersions.class))
+                           .method(named("readNodeIndexStatuses")).intercept(MethodDelegation.to(ReadNodeIndexStatuses.class))
                            .make()
                            .load(loader, ClassLoadingStrategy.Default.INJECTION);
         }
@@ -694,22 +684,32 @@ public class IndexAvailabilityTest extends TestBaseImpl
             }
         }
 
-        public static class AllIndexStatuses
+        public static class ReadAllIndexStatuses
         {
             @SuppressWarnings("unused")
-            public static Map<NodeId, Map<String, Index.Status>> allIndexStatuses(@SuperCall Callable<Map<NodeId, Map<String, Index.Status>>> zuper) throws Exception
+            public static Map<NodeId, NodeIndexStatuses> readAllIndexStatuses(@SuperCall Callable<Map<NodeId, NodeIndexStatuses>> zuper) throws Exception
             {
-                recordIfOnQueryPath("allIndexStatuses");
+                recordIfOnQueryPath("readAllIndexStatuses");
                 return zuper.call();
             }
         }
 
-        public static class QueryIndexEvents
+        public static class ReadIndexStatusVersions
         {
             @SuppressWarnings("unused")
-            public static UntypedResultSet queryIndexEvents(String date, long sinceTimestampMillis, @SuperCall Callable<UntypedResultSet> zuper) throws Exception
+            public static Map<NodeId, UUID> readIndexStatusVersions(@SuperCall Callable<Map<NodeId, UUID>> zuper) throws Exception
             {
-                recordIfOnQueryPath("queryIndexEvents");
+                recordIfOnQueryPath("readIndexStatusVersions");
+                return zuper.call();
+            }
+        }
+
+        public static class ReadNodeIndexStatuses
+        {
+            @SuppressWarnings("unused")
+            public static NodeIndexStatuses readNodeIndexStatuses(NodeId nodeId, @SuperCall Callable<NodeIndexStatuses> zuper) throws Exception
+            {
+                recordIfOnQueryPath("readNodeIndexStatuses");
                 return zuper.call();
             }
         }

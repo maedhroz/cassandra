@@ -18,52 +18,75 @@
 
 package org.apache.cassandra.schema;
 
-import java.time.LocalDate;
-import java.time.ZoneOffset;
-import java.util.Date;
+import java.util.UUID;
 
+import org.junit.After;
 import org.junit.Test;
 
 import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.cql3.QueryProcessor;
-import org.apache.cassandra.cql3.UntypedResultSet;
-import org.apache.cassandra.db.ConsistencyLevel;
 import org.apache.cassandra.index.Index;
+import org.apache.cassandra.schema.SystemDistributedKeyspace.NodeIndexStatuses;
+import org.apache.cassandra.tcm.membership.NodeId;
 
 import static java.lang.String.format;
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertNotEquals;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
 
 public class SystemDistributedKeyspaceIndexStatusTest extends CQLTester
 {
-    // queryIndexEvents binds the watermark as a long to "event_time > ?", but event_time is a timestamp column. Internal
-    // query options convert bind values with TimestampType.decomposeUntyped(), which casts to Date and throws
-    // ClassCastException before the query runs. The QUORUM attempt and the ONE retry both fail this way, the inner catch
-    // returns null without logging, and pollIndexEvents never processes an event.
-    @Test
-    public void queryIndexEventsReturnsTodaysEvents()
+    // A NodeId that no real node uses, so these rows never collide with the local node's partition.
+    private static final NodeId PEER = new NodeId(99);
+
+    @After
+    public void removePeer()
     {
-        String today = LocalDate.now(ZoneOffset.UTC).toString();
-        QueryProcessor.executeInternal(format("INSERT INTO %s.%s (date, event_time, index_name, node_id, event) VALUES (?, ?, ?, ?, ?)",
-                                              SchemaConstants.DISTRIBUTED_KEYSPACE_NAME, SystemDistributedKeyspace.INDEX_EVENTS),
-                                       today, new Date(), "ks.idx", 99, Index.Status.BUILD_SUCCEEDED.toString());
+        QueryProcessor.executeInternal(format("DELETE FROM %s.%s WHERE node_id = ?", SchemaConstants.DISTRIBUTED_KEYSPACE_NAME, SystemDistributedKeyspace.INDEX_BUILD_STATUS),
+                                       PEER.id());
+    }
 
-        String failure;
-        try
-        {
-            QueryProcessor.execute(format("SELECT index_name FROM %s.%s WHERE date = ? AND event_time > ?",
-                                          SchemaConstants.DISTRIBUTED_KEYSPACE_NAME, SystemDistributedKeyspace.INDEX_EVENTS),
-                                   ConsistencyLevel.ONE, today, 0L);
-            failure = "none";
-        }
-        catch (Throwable t)
-        {
-            failure = t.getClass().getName() + ": " + t.getMessage();
-        }
+    @Test
+    public void statusWriteBumpsPartitionVersion()
+    {
+        SystemDistributedKeyspace.updateIndexStatus(PEER, "ks", "idx", Index.Status.FULL_REBUILD_STARTED);
+        UUID first = SystemDistributedKeyspace.readIndexStatusVersions().get(PEER);
+        assertNotNull(first);
 
-        UntypedResultSet results = SystemDistributedKeyspace.queryIndexEvents(today, 0L);
-        assertNotNull("queryIndexEvents returned null for a partition with an event. " +
-                      "Binding the same query with a long timestamp throws: " + failure, results);
-        assertTrue("Expected the inserted event in today's partition", results.size() > 0);
+        SystemDistributedKeyspace.updateIndexStatus(PEER, "ks", "idx", Index.Status.BUILD_SUCCEEDED);
+        NodeIndexStatuses read = SystemDistributedKeyspace.readNodeIndexStatuses(PEER);
+        assertNotEquals(first, read.version);
+        assertEquals(read.version, SystemDistributedKeyspace.readIndexStatusVersions().get(PEER));
+        assertEquals(Index.Status.BUILD_SUCCEEDED, read.statuses.get("ks.idx"));
+    }
+
+    @Test
+    public void dropRemovesRowAndBumpsPartitionVersion()
+    {
+        SystemDistributedKeyspace.updateIndexStatus(PEER, "ks", "idx", Index.Status.BUILD_SUCCEEDED);
+        UUID before = SystemDistributedKeyspace.readNodeIndexStatuses(PEER).version;
+
+        SystemDistributedKeyspace.setIndexRemoved(PEER, "ks", "idx");
+
+        // The partition keeps only its static version, which reads as one row with null clustering columns.
+        NodeIndexStatuses after = SystemDistributedKeyspace.readNodeIndexStatuses(PEER);
+        assertTrue(after.statuses.isEmpty());
+        assertNotNull(after.version);
+        assertNotEquals(before, after.version);
+    }
+
+    @Test
+    public void unknownStatusIsSkipped()
+    {
+        SystemDistributedKeyspace.updateIndexStatus(PEER, "ks", "known", Index.Status.BUILD_SUCCEEDED);
+        QueryProcessor.executeInternal(format("UPDATE %s.%s SET status = ? WHERE node_id = ? AND keyspace_name = ? AND index_name = ?",
+                                              SchemaConstants.DISTRIBUTED_KEYSPACE_NAME, SystemDistributedKeyspace.INDEX_BUILD_STATUS),
+                                       "NOT_A_STATUS", PEER.id(), "ks", "unknown");
+
+        NodeIndexStatuses read = SystemDistributedKeyspace.readNodeIndexStatuses(PEER);
+        assertEquals(1, read.statuses.size());
+        assertEquals(Index.Status.BUILD_SUCCEEDED, read.statuses.get("ks.known"));
+        assertEquals(read.statuses, SystemDistributedKeyspace.readAllIndexStatuses().get(PEER).statuses);
     }
 }

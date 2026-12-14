@@ -20,8 +20,6 @@ package org.apache.cassandra.schema;
 import java.io.PrintWriter;
 import java.io.StringWriter;
 import java.nio.ByteBuffer;
-import java.time.LocalDate;
-import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
@@ -57,6 +55,7 @@ import org.apache.cassandra.db.compression.CompressionDictionary;
 import org.apache.cassandra.db.compression.CompressionDictionary.LightweightCompressionDictionary;
 import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dht.Token;
+import org.apache.cassandra.exceptions.RequestExecutionException;
 import org.apache.cassandra.index.Index;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.repair.CommonRange;
@@ -96,7 +95,7 @@ public final class SystemDistributedKeyspace
      * gen 6: add denylist table
      * gen 7: add auto_repair_history and auto_repair_priority tables for AutoRepair feature
      * gen 8: add compression_dictionaries for dictionary-based compression algorithms (e.g. zstd)
-     * gen 9: add index_build_status and index_events tables for CASSANDRA-21264
+     * gen 9: add index_build_status table for CASSANDRA-21264
      *
      * // TODO: TCM - how do we evolve these tables?
      */
@@ -118,13 +117,10 @@ public final class SystemDistributedKeyspace
 
     public static final String INDEX_BUILD_STATUS = "index_build_status";
 
-    public static final String INDEX_EVENTS = "index_events";
-
     public static final Set<String> TABLE_NAMES = ImmutableSet.of(REPAIR_HISTORY, PARENT_REPAIR_HISTORY,
                                                                   VIEW_BUILD_STATUS, PARTITION_DENYLIST_TABLE,
                                                                   AUTO_REPAIR_HISTORY, AUTO_REPAIR_PRIORITY,
-                                                                  COMPRESSION_DICTIONARIES, INDEX_BUILD_STATUS,
-                                                                  INDEX_EVENTS);
+                                                                  COMPRESSION_DICTIONARIES, INDEX_BUILD_STATUS);
 
     public static final String REPAIR_HISTORY_CQL = "CREATE TABLE IF NOT EXISTS %s ("
                                                      + "keyspace_name text,"
@@ -225,29 +221,17 @@ public final class SystemDistributedKeyspace
     private static final TableMetadata CompressionDictionariesTable =
         parse(COMPRESSION_DICTIONARIES, "Compression dictionaries for applicable tables", COMPRESSION_DICTIONARIES_CQL).build();
 
+    // One partition per node and one row per index. The static version changes on every write to the partition, so
+    // pollers can find changed nodes by reading only partition heads.
     public static final String INDEX_BUILD_STATUS_CQL = "CREATE TABLE IF NOT EXISTS %s (" +
                                                         "node_id int," +
                                                         "keyspace_name text," +
                                                         "index_name text," +
                                                         "status text," +
-                                                        "PRIMARY KEY (node_id, keyspace_name, index_name))";
+                                                        "version timeuuid static," +
+                                                        "PRIMARY KEY ((node_id), keyspace_name, index_name))";
     private static final TableMetadata IndexBuildStatus =
             parse(INDEX_BUILD_STATUS, "Index build status", INDEX_BUILD_STATUS_CQL).build();
-
-    private static final String INDEX_EVENTS_CQL = "CREATE TABLE IF NOT EXISTS %s (" +
-                                                   "date text," +
-                                                   "event_time timestamp," +
-                                                   "index_name text," +
-                                                   "node_id int," +
-                                                   "event text," +
-                                                   "PRIMARY KEY (date, event_time, index_name, node_id)) " +
-                                                   "WITH CLUSTERING ORDER BY (event_time ASC)";
-
-    private static final TableMetadata IndexEventsTable =
-        parse(INDEX_EVENTS, "Index events for applicable tables", INDEX_EVENTS_CQL)
-        .defaultTimeToLive((int) TimeUnit.DAYS.toSeconds(7))
-        .compaction(CompactionParams.twcs(ImmutableMap.of("compaction_window_unit","DAYS",
-                                                          "compaction_window_size","1"))).build();
 
     private static TableMetadata.Builder parse(String table, String description, String cql)
     {
@@ -264,7 +248,7 @@ public final class SystemDistributedKeyspace
                                        Tables.of(RepairHistory, ParentRepairHistory,
                                                  ViewBuildStatus, IndexBuildStatus, PartitionDenylistTable,
                                                  AutoRepairHistoryTable, AutoRepairPriorityTable,
-                                                 CompressionDictionariesTable, IndexEventsTable));
+                                                 CompressionDictionariesTable));
     }
 
     public static void startParentRepair(TimeUUID parent_id, String keyspaceName, String[] cfnames, RepairOption options)
@@ -449,59 +433,60 @@ public final class SystemDistributedKeyspace
         forceBlockingFlush(VIEW_BUILD_STATUS, ColumnFamilyStore.FlushReason.INTERNALLY_FORCED);
     }
 
+    /**
+     * The statuses of one node's indexes, together with the partition version they were read with.
+     */
+    public static final class NodeIndexStatuses
+    {
+        @Nullable
+        public final UUID version;
+        public final Map<String, Index.Status> statuses;
+
+        public NodeIndexStatuses(@Nullable UUID version, Map<String, Index.Status> statuses)
+        {
+            this.version = version;
+            this.statuses = Collections.unmodifiableMap(statuses);
+        }
+    }
+
+    /**
+     * Writes the status of one local index and bumps the version of the node's partition.
+     *
+     * @throws RequestExecutionException if the write fails at both QUORUM and ONE
+     */
     public static void updateIndexStatus(NodeId nodeId, String keyspace, String index, Index.Status status)
     {
-        String query = "INSERT INTO %s.%s (node_id, keyspace_name, index_name, status) VALUES (?, ?, ?, ?)";
-        try
-        {
-            QueryProcessor.execute(format(query, SchemaConstants.DISTRIBUTED_KEYSPACE_NAME, INDEX_BUILD_STATUS),
-                                   ConsistencyLevel.QUORUM, nodeId.id(), keyspace, index, status.toString());
-        }
-        catch (Exception e)
-        {
-            logger.warn("Failed to update index status with QUORUM for {}.{}, retrying with ONE", keyspace, index);
-            QueryProcessor.execute(format(query, SchemaConstants.DISTRIBUTED_KEYSPACE_NAME, INDEX_BUILD_STATUS),
-                                   ConsistencyLevel.ONE, nodeId.id(), keyspace, index, status.toString());
-        }
+        String query = format("UPDATE %s.%s SET status = ?, version = now() WHERE node_id = ? AND keyspace_name = ? AND index_name = ?",
+                              SchemaConstants.DISTRIBUTED_KEYSPACE_NAME, INDEX_BUILD_STATUS);
+        executeWithFallback(query, status.toString(), nodeId.id(), keyspace, index);
     }
 
-    public static void setIndexRemoved(NodeId nodeId, String keyspaceName, String indexName)
+    /**
+     * Deletes the status row of one local index and bumps the version of the node's partition in the same
+     * single-partition batch.
+     *
+     * @throws RequestExecutionException if the write fails at both QUORUM and ONE
+     */
+    public static void setIndexRemoved(NodeId nodeId, String keyspace, String index)
     {
-        String buildReq = format("DELETE FROM %s.%s WHERE node_id = ? AND keyspace_name = ? AND index_name = ?",
-                                 SchemaConstants.DISTRIBUTED_KEYSPACE_NAME, INDEX_BUILD_STATUS);
-        try
-        {
-            QueryProcessor.execute(buildReq, ConsistencyLevel.QUORUM, nodeId.id(), keyspaceName, indexName);
-        }
-        catch (Exception e)
-        {
-            logger.warn("Failed to remove index status with QUORUM for {}.{}, retrying with ONE", keyspaceName, indexName);
-            QueryProcessor.execute(buildReq, ConsistencyLevel.ONE, nodeId.id(), keyspaceName, indexName);
-        }
-        forceBlockingFlush(INDEX_BUILD_STATUS, ColumnFamilyStore.FlushReason.INTERNALLY_FORCED);
+        String query = format("BEGIN UNLOGGED BATCH " +
+                              "DELETE FROM %1$s.%2$s WHERE node_id = ? AND keyspace_name = ? AND index_name = ?; " +
+                              "UPDATE %1$s.%2$s SET version = now() WHERE node_id = ?; " +
+                              "APPLY BATCH",
+                              SchemaConstants.DISTRIBUTED_KEYSPACE_NAME, INDEX_BUILD_STATUS);
+        executeWithFallback(query, nodeId.id(), keyspace, index, nodeId.id());
     }
 
+    /**
+     * Reads every row of the index status table. Returns an empty map if the read fails or is interrupted.
+     */
     public static Map<NodeId, Map<String, Index.Status>> allIndexStatuses()
     {
-        String query = format("SELECT node_id, keyspace_name, index_name, status FROM %s.%s",
-                              SchemaConstants.DISTRIBUTED_KEYSPACE_NAME, INDEX_BUILD_STATUS);
-        UntypedResultSet results;
-
         try
         {
-            try
-            {
-                results = QueryProcessor.execute(query, ConsistencyLevel.QUORUM);
-            }
-            catch (UncheckedInterruptedException e)
-            {
-                throw e;
-            }
-            catch (Exception e)
-            {
-                logger.warn("Failed to load index statuses with QUORUM, retrying with ONE");
-                results = QueryProcessor.execute(query, ConsistencyLevel.ONE);
-            }
+            Map<NodeId, Map<String, Index.Status>> statuses = new HashMap<>();
+            readAllIndexStatuses().forEach((nodeId, node) -> statuses.put(nodeId, node.statuses));
+            return statuses;
         }
         catch (UncheckedInterruptedException e)
         {
@@ -513,45 +498,104 @@ public final class SystemDistributedKeyspace
             logger.warn("Unable to load index statuses from system table: {}", e.getMessage());
             return Collections.emptyMap();
         }
+    }
 
-        Map<NodeId, Map<String, Index.Status>> allStatuses = new HashMap<>();
-        for (UntypedResultSet.Row row : results)
+    /**
+     * Reads every row of the index status table, grouped by node. Each node's version is the one returned with that
+     * node's first row, so it is never newer than the rows read with it.
+     *
+     * @throws RequestExecutionException if the read fails at both QUORUM and ONE
+     */
+    public static Map<NodeId, NodeIndexStatuses> readAllIndexStatuses()
+    {
+        String query = format("SELECT node_id, keyspace_name, index_name, status, version FROM %s.%s",
+                              SchemaConstants.DISTRIBUTED_KEYSPACE_NAME, INDEX_BUILD_STATUS);
+        Map<NodeId, UUID> versions = new HashMap<>();
+        Map<NodeId, Map<String, Index.Status>> statuses = new HashMap<>();
+        for (UntypedResultSet.Row row : executeWithFallback(query))
         {
             NodeId nodeId = new NodeId(row.getInt("node_id"));
-            String identifier = row.getString("keyspace_name") + '.' + row.getString("index_name");
-            Index.Status status = Index.Status.valueOf(row.getString("status"));
-            allStatuses.computeIfAbsent(nodeId, k -> new HashMap<>()).put(identifier, status);
+            if (!versions.containsKey(nodeId))
+                versions.put(nodeId, row.has("version") ? row.getUUID("version") : null);
+            Map<String, Index.Status> nodeStatuses = statuses.computeIfAbsent(nodeId, k -> new HashMap<>());
+            addStatus(row, nodeStatuses);
         }
 
-        return allStatuses;
+        Map<NodeId, NodeIndexStatuses> result = new HashMap<>();
+        statuses.forEach((nodeId, nodeStatuses) -> result.put(nodeId, new NodeIndexStatuses(versions.get(nodeId), nodeStatuses)));
+        return result;
     }
 
-    public static void recordIndexEvent(NodeId nodeId, String keyspace, String index, Index.Status status)
+    /**
+     * Reads the partition version of every node in the index status table.
+     *
+     * @throws RequestExecutionException if the read fails at both QUORUM and ONE
+     */
+    public static Map<NodeId, UUID> readIndexStatusVersions()
     {
-        String query = format("INSERT INTO %s.%s (date, event_time, index_name, node_id, event) VALUES (?, to_timestamp(now()), ?, ?, ?)",
-                              SchemaConstants.DISTRIBUTED_KEYSPACE_NAME, INDEX_EVENTS);
-        QueryProcessor.execute(query, ConsistencyLevel.QUORUM,
-                               LocalDate.now(ZoneOffset.UTC).toString(), keyspace + '.' + index, nodeId.id(), status.toString());
+        String query = format("SELECT DISTINCT node_id, version FROM %s.%s",
+                              SchemaConstants.DISTRIBUTED_KEYSPACE_NAME, INDEX_BUILD_STATUS);
+        Map<NodeId, UUID> versions = new HashMap<>();
+        for (UntypedResultSet.Row row : executeWithFallback(query))
+            versions.put(new NodeId(row.getInt("node_id")), row.has("version") ? row.getUUID("version") : null);
+        return versions;
     }
 
-    public static UntypedResultSet queryIndexEvents(String date, long sinceTimestampMillis)
+    /**
+     * Reads one node's partition of the index status table.
+     *
+     * @throws RequestExecutionException if the read fails at both QUORUM and ONE
+     */
+    public static NodeIndexStatuses readNodeIndexStatuses(NodeId nodeId)
     {
-        String query = format("SELECT index_name, node_id, event, event_time FROM %s.%s WHERE date = ? AND event_time > ?",
-                              SchemaConstants.DISTRIBUTED_KEYSPACE_NAME, INDEX_EVENTS);
+        String query = format("SELECT keyspace_name, index_name, status, version FROM %s.%s WHERE node_id = ?",
+                              SchemaConstants.DISTRIBUTED_KEYSPACE_NAME, INDEX_BUILD_STATUS);
+        UUID version = null;
+        boolean first = true;
+        Map<String, Index.Status> statuses = new HashMap<>();
+        for (UntypedResultSet.Row row : executeWithFallback(query, nodeId.id()))
+        {
+            if (first)
+            {
+                version = row.has("version") ? row.getUUID("version") : null;
+                first = false;
+            }
+            addStatus(row, statuses);
+        }
+        return new NodeIndexStatuses(version, statuses);
+    }
+
+    private static void addStatus(UntypedResultSet.Row row, Map<String, Index.Status> statuses)
+    {
+        // A partition with only its static version returns one row with null clustering columns.
+        if (!row.has("keyspace_name") || !row.has("index_name") || !row.has("status"))
+            return;
+
+        String identifier = row.getString("keyspace_name") + '.' + row.getString("index_name");
         try
         {
-            return QueryProcessor.execute(query, ConsistencyLevel.QUORUM, date, sinceTimestampMillis);
+            statuses.put(identifier, Index.Status.valueOf(row.getString("status")));
+        }
+        catch (IllegalArgumentException e)
+        {
+            logger.debug("Ignoring unknown index status {} for {}", row.getString("status"), identifier);
+        }
+    }
+
+    private static UntypedResultSet executeWithFallback(String query, Object... values)
+    {
+        try
+        {
+            return QueryProcessor.execute(query, ConsistencyLevel.QUORUM, values);
+        }
+        catch (UncheckedInterruptedException e)
+        {
+            throw e;
         }
         catch (Exception e)
         {
-            try
-            {
-                return QueryProcessor.execute(query, ConsistencyLevel.ONE, date, sinceTimestampMillis);
-            }
-            catch (Exception ex)
-            {
-                return null;
-            }
+            logger.debug("Index status query failed at QUORUM, retrying at ONE: {}", e.getMessage());
+            return QueryProcessor.execute(query, ConsistencyLevel.ONE, values);
         }
     }
 

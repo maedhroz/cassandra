@@ -58,7 +58,7 @@ public class DistributedSystemKeyspaceEvolutionTest extends TestBaseImpl
 
     // A restart from a metadata snapshot taken after Initialize does not replay it. The snapshot stores the schema as
     // serialized data, so system_distributed keeps the definition it was initialized with, and nothing adds tables from a
-    // newer GENERATION afterwards. For the gen 9 index status tables, the cluster's minimum version still passes the
+    // newer GENERATION afterwards. For the gen 9 index status table, the cluster's minimum version still passes the
     // check in propagateLocalIndexStatus, so gossip is skipped, the table writes fail, and index status reaches no peer.
     @Test
     public void newTablesAreAddedWhenRestartingFromSnapshot() throws Exception
@@ -80,7 +80,7 @@ public class DistributedSystemKeyspaceEvolutionTest extends TestBaseImpl
         {
             IInvokableInstance node = cluster.get(1);
             boolean presentBefore = node.callOnInstance(DistributedSystemKeyspaceEvolutionTest::gen9TablesExist);
-            assertFalse("Precondition: the first start should initialize system_distributed without the gen 9 tables", presentBefore);
+            assertFalse("Precondition: the first start should initialize system_distributed without the gen 9 table", presentBefore);
 
             if (snapshotBeforeRestart)
             {
@@ -93,7 +93,7 @@ public class DistributedSystemKeyspaceEvolutionTest extends TestBaseImpl
             node.startup();
 
             boolean presentAfter = node.callOnInstance(DistributedSystemKeyspaceEvolutionTest::gen9TablesExist);
-            assertTrue(format("After a restart on the gen 9 binary (snapshot before restart: %s), index_build_status and index_events are still missing",
+            assertTrue(format("After a restart on the gen 9 binary (snapshot before restart: %s), index_build_status is still missing",
                               snapshotBeforeRestart),
                        presentAfter);
         }
@@ -101,8 +101,7 @@ public class DistributedSystemKeyspaceEvolutionTest extends TestBaseImpl
 
     static boolean gen9TablesExist()
     {
-        return Schema.instance.getTableMetadata(SchemaConstants.DISTRIBUTED_KEYSPACE_NAME, SystemDistributedKeyspace.INDEX_BUILD_STATUS) != null
-               && Schema.instance.getTableMetadata(SchemaConstants.DISTRIBUTED_KEYSPACE_NAME, SystemDistributedKeyspace.INDEX_EVENTS) != null;
+        return Schema.instance.getTableMetadata(SchemaConstants.DISTRIBUTED_KEYSPACE_NAME, SystemDistributedKeyspace.INDEX_BUILD_STATUS) != null;
     }
 
     public static class Gen8Schema
@@ -120,8 +119,7 @@ public class DistributedSystemKeyspaceEvolutionTest extends TestBaseImpl
         public static KeyspaceMetadata metadata(@SuperCall Callable<KeyspaceMetadata> zuper) throws Exception
         {
             KeyspaceMetadata metadata = zuper.call();
-            return metadata.withSwapped(metadata.tables.without(SystemDistributedKeyspace.INDEX_BUILD_STATUS)
-                                                       .without(SystemDistributedKeyspace.INDEX_EVENTS));
+            return metadata.withSwapped(metadata.tables.without(SystemDistributedKeyspace.INDEX_BUILD_STATUS));
         }
     }
 }

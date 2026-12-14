@@ -53,6 +53,7 @@ import static net.bytebuddy.matcher.ElementMatchers.named;
 import static org.apache.cassandra.distributed.api.Feature.GOSSIP;
 import static org.apache.cassandra.distributed.api.Feature.NETWORK;
 import static org.apache.cassandra.distributed.test.sai.SAIUtil.waitForIndexQueryable;
+import static org.awaitility.Awaitility.await;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
@@ -69,7 +70,7 @@ public class IndexStatusPropagationThreadingTest extends TestBaseImpl
     {
         cluster = init(Cluster.build(3)
                               .withConfig(config -> config.with(GOSSIP).with(NETWORK)
-                                                          .set("index_status_poll_interval_in_seconds", "0"))
+                                                          .set("index_status_poll_interval_in_seconds", "1"))
                               .withInstanceInitializer(WriteProbe::install)
                               .start());
     }
@@ -89,11 +90,9 @@ public class IndexStatusPropagationThreadingTest extends TestBaseImpl
             instance.runOnInstance(() -> WriteProbe.RECORDS.clear());
     }
 
-    // propagateLocalIndexStatus is synchronized and runs its table writes inline. For DROPPED that means a QUORUM delete
-    // with a ONE retry, a blocking flush, and a QUORUM event insert. The schema listener applies index drops on the
-    // GlobalLogFollower thread, so these writes hold the IndexStatusManager monitor that every index read needs, and they
-    // block the application of later metadata epochs. The gossip path avoids this by submitting its update to
-    // statusPropagationExecutor.
+    // Index drops are applied by the schema listener on the GlobalLogFollower thread. Their status writes must run on
+    // the propagation executor, outside the IndexStatusManager monitor, so that a slow or failing QUORUM write blocks
+    // neither index reads nor the application of later metadata epochs.
     @Test
     public void indexDropDoesNotWriteUnderMonitorOrOnLogThread() throws Exception
     {
@@ -102,8 +101,10 @@ public class IndexStatusPropagationThreadingTest extends TestBaseImpl
         cluster.coordinator(1).execute(format("INSERT INTO %s.t (pk, a, b, c) VALUES (0, 0, 0, 0)", ks), ConsistencyLevel.ALL);
 
         cluster.schemaChange(format("DROP INDEX %s.drop_a", ks));
+        // Status writes may run asynchronously, so wait for the drop's write before checking where it ran.
+        await().atMost(30, TimeUnit.SECONDS).until(() -> records(cluster.get(1)).stream().anyMatch(r -> r.startsWith("setIndexRemoved")));
         List<String> writes = records(cluster.get(1)).stream()
-                                                     .filter(r -> r.startsWith("setIndexRemoved") || r.startsWith("recordIndexEvent"))
+                                                     .filter(r -> r.startsWith("setIndexRemoved") || r.startsWith("updateIndexStatus"))
                                                      .collect(Collectors.toList());
         assertFalse("Expected the drop to write status rows on node1", writes.isEmpty());
 
@@ -133,10 +134,8 @@ public class IndexStatusPropagationThreadingTest extends TestBaseImpl
         assertTrue("An SAI query on another index took " + queryMillis + "ms while a DROP INDEX was propagating", queryMillis < 1000);
     }
 
-    // setIndexRemoved issues a distributed QUORUM DELETE and then calls forceBlockingFlush on index_build_status. A local
-    // flush does nothing for the durability or visibility of a distributed write, and the local node may not replicate
-    // that node_id partition. The flush runs inside propagateLocalIndexStatus, so it waits on the post-flush executor
-    // while holding the IndexStatusManager monitor on the metadata log thread.
+    // Removing a status row is a distributed write, so a local flush of index_build_status adds nothing to its
+    // durability or visibility, and the local node may not even replicate that node_id partition.
     @Test
     public void dropIndexDoesNotFlushStatusTable()
     {
@@ -144,6 +143,7 @@ public class IndexStatusPropagationThreadingTest extends TestBaseImpl
         createKeyspaceWithIndexes(ks, "flush_a", "a");
 
         cluster.schemaChange(format("DROP INDEX %s.flush_a", ks));
+        await().atMost(30, TimeUnit.SECONDS).until(() -> records(cluster.get(1)).stream().anyMatch(r -> r.startsWith("setIndexRemoved")));
 
         List<String> flushes = records(cluster.get(1)).stream()
                                                       .filter(r -> r.startsWith("forceBlockingFlush|" + SystemDistributedKeyspace.INDEX_BUILD_STATUS))
@@ -176,7 +176,7 @@ public class IndexStatusPropagationThreadingTest extends TestBaseImpl
         {
             new ByteBuddy().rebase(SystemDistributedKeyspace.class)
                            .method(named("setIndexRemoved")).intercept(MethodDelegation.to(SetIndexRemoved.class))
-                           .method(named("recordIndexEvent")).intercept(MethodDelegation.to(RecordIndexEvent.class))
+                           .method(named("updateIndexStatus")).intercept(MethodDelegation.to(UpdateIndexStatus.class))
                            .method(named("forceBlockingFlush")).intercept(MethodDelegation.to(ForceBlockingFlush.class))
                            .make()
                            .load(loader, ClassLoadingStrategy.Default.INJECTION);
@@ -210,12 +210,12 @@ public class IndexStatusPropagationThreadingTest extends TestBaseImpl
             }
         }
 
-        public static class RecordIndexEvent
+        public static class UpdateIndexStatus
         {
             @SuppressWarnings("unused")
-            public static void recordIndexEvent(NodeId nodeId, String keyspace, String index, Index.Status status, @SuperCall Callable<?> zuper) throws Exception
+            public static void updateIndexStatus(NodeId nodeId, String keyspace, String index, Index.Status status, @SuperCall Callable<?> zuper) throws Exception
             {
-                record("recordIndexEvent", keyspace + '.' + index + '=' + status);
+                record("updateIndexStatus", keyspace + '.' + index + '=' + status);
                 zuper.call();
             }
         }
