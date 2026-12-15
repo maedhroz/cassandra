@@ -23,7 +23,10 @@ import org.junit.Test;
 import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.guardrails.Guardrails;
 import org.apache.cassandra.distributed.Cluster;
+import org.apache.cassandra.distributed.api.ConsistencyLevel;
+import org.apache.cassandra.service.StorageService;
 
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.Assert.assertEquals;
 
 public class SSTableReadLogsQueryTest extends TestBaseImpl
@@ -70,7 +73,9 @@ public class SSTableReadLogsQueryTest extends TestBaseImpl
             });
 
             cluster.get(1).runOnInstance(() -> {
-                Guardrails.instance.setSSTablesPerReadThreshold(25, -1);
+                StorageService.instance.setSSTablesPerReadLogThreshold(25);
+                assertEquals(25, StorageService.instance.getSSTablesPerReadLogThreshold());
+                assertEquals(25, Guardrails.instance.getSSTablesPerReadWarnThreshold());
             });
 
             for (int i = 0; i <= 25; i++)
@@ -85,6 +90,35 @@ public class SSTableReadLogsQueryTest extends TestBaseImpl
 
             String query = "SELECT * FROM " + KEYSPACE + ".tbl WHERE pk = 2";
             cluster.get(1).executeInternalWithResult(query);
+
+            assertEquals(1, cluster.get(1).logs().watchFor("The following query").getResult().size());
+        }
+    }
+
+    @Test
+    public void abortLoggedWhenWarnThresholdDisabledTest() throws Throwable
+    {
+        try (Cluster cluster = init(Cluster.build(1)
+                                           .withConfig(c -> c.set("read_thresholds_enabled", true))
+                                           .start()))
+        {
+            cluster.schemaChange("CREATE TABLE " + KEYSPACE + ".tbl (pk int, c int, v int, PRIMARY KEY (pk, c))");
+
+            cluster.get(1).runOnInstance(() -> {
+                Keyspace.open(KEYSPACE).getColumnFamilyStore("tbl").disableAutoCompaction();
+                Guardrails.instance.setSSTablesPerReadThreshold(-1, 5);
+            });
+
+            for (int i = 0; i < 6; i++)
+            {
+                cluster.get(1).executeInternal(String.format("INSERT INTO " + KEYSPACE + ".tbl (pk, c, v) VALUES (0, %s, %s)", i, i));
+                cluster.get(1).flush(withKeyspace("%s"));
+            }
+
+            // a client read on the coordinator's own replica aborts without going through the verb handler's error log
+            String query = "SELECT * FROM " + KEYSPACE + ".tbl WHERE pk = 0";
+            assertThatThrownBy(() -> cluster.coordinator(1).execute(query, ConsistencyLevel.ONE))
+            .hasStackTraceContaining("sstables_per_read_fail_threshold");
 
             assertEquals(1, cluster.get(1).logs().watchFor("The following query").getResult().size());
         }
