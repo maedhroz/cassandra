@@ -816,7 +816,14 @@ public abstract class ReadCommand extends AbstractReadQuery
 
         private boolean fails(int sstables)
         {
-            return applies && Guardrails.sstablesPerRead.failsOn(sstables, null);
+            return applies && Guardrails.sstablesPerRead.failsOn(sstables, null) && clusterSupportsAbort();
+        }
+
+        // Older coordinators drop TOO_MANY_SSTABLES_FAIL and would treat the empty response as a successful read.
+        private boolean clusterSupportsAbort()
+        {
+            // TODO: This would be 6 if we start in 6.0 instead of trunk
+            return ClusterMetadata.current().directory.clusterMinVersion.cassandraVersion.major >= 7; 
         }
 
         private void maybeLog(int sstables)
