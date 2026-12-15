@@ -116,6 +116,7 @@ public class GuardrailsOptions implements GuardrailsConfig
         validateTimestampThreshold(config.minimum_timestamp_warn_threshold, config.minimum_timestamp_fail_threshold, "minimum_timestamp");
         validateMaxLongThreshold(config.sai_sstable_indexes_per_query_warn_threshold, config.sai_sstable_indexes_per_query_fail_threshold, "sai_sstable_indexes_per_query");
         validateMaxIntThreshold(config.sstables_per_read_warn_threshold, config.sstables_per_read_fail_threshold, "sstables_per_read");
+        validateMaxIntThreshold(config.sstables_per_range_read_warn_threshold, config.sstables_per_range_read_fail_threshold, "sstables_per_range_read");
         validatePasswordPolicy(config.password_policy);
         validateRoleNamePolicy(config.role_name_policy);
         validateAndSanitizeClientDriverVersions(config.minimum_client_driver_versions_warned, "minimum_client_driver_versions_warned");
@@ -1300,6 +1301,33 @@ public class GuardrailsOptions implements GuardrailsConfig
                                   fail,
                                   () -> config.sstables_per_read_fail_threshold,
                                   x -> config.sstables_per_read_fail_threshold = x);
+    }
+
+    @Override
+    public int getSSTablesPerRangeReadWarnThreshold()
+    {
+        return config.sstables_per_range_read_warn_threshold;
+    }
+
+    @Override
+    public int getSSTablesPerRangeReadFailThreshold()
+    {
+        return config.sstables_per_range_read_fail_threshold;
+    }
+
+    @Override
+    public void setSSTablesPerRangeReadThreshold(int warn, int fail)
+    {
+        validateMaxIntThreshold(warn, fail, "sstables_per_range_read");
+        updatePropertyWithLogging("sstables_per_range_read_warn_threshold",
+                                  warn,
+                                  () -> config.sstables_per_range_read_warn_threshold,
+                                  x -> config.sstables_per_range_read_warn_threshold = x);
+
+        updatePropertyWithLogging("sstables_per_range_read_fail_threshold",
+                                  fail,
+                                  () -> config.sstables_per_range_read_fail_threshold,
+                                  x -> config.sstables_per_range_read_fail_threshold = x);
     }
 
     @Override

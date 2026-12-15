@@ -194,14 +194,14 @@ public class WarningsSnapshot
     public static String tooManySSTablesReadWarnMessage(int nodes, long value, String cql)
     {
         return String.format("%s nodes read from up to %s SSTables in a single local read " +
-                             "and issued warnings for query %s (see sstables_per_read_warn_threshold)", nodes, value, cql);
+                             "and issued warnings for query %s (see sstables_per_read_warn_threshold or sstables_per_range_read_warn_threshold)", nodes, value, cql);
     }
 
     @VisibleForTesting
     public static String tooManySSTablesReadAbortMessage(int nodes, long value, String cql)
     {
         return String.format("%s nodes read from over %s SSTables in a single local read " +
-                             "and aborted the query %s (see sstables_per_read_fail_threshold)", nodes, value, cql);
+                             "and aborted the query %s (see sstables_per_read_fail_threshold or sstables_per_range_read_fail_threshold)", nodes, value, cql);
     }
 
     @Override

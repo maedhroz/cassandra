@@ -56,6 +56,7 @@ import org.apache.cassandra.db.filter.RowFilter;
 import org.apache.cassandra.db.filter.TombstoneOverwhelmingException;
 import org.apache.cassandra.db.filter.TooManySSTablesReadException;
 import org.apache.cassandra.db.guardrails.Guardrails;
+import org.apache.cassandra.db.guardrails.MaxThreshold;
 import org.apache.cassandra.db.partitions.PurgeFunction;
 import org.apache.cassandra.db.partitions.UnfilteredPartitionIterator;
 import org.apache.cassandra.db.partitions.UnfilteredPartitionIterators;
@@ -778,13 +779,14 @@ public abstract class ReadCommand extends AbstractReadQuery
     }
 
     /**
-     * Per-read instance of the {@code sstables_per_read} guardrail. Limited to client reads on user
-     * tables, like {@link #shouldTrackSize}. Also tracks whether the diagnostic "has read N SSTables"
-     * log has already fired for this read, so {@link #failIfTooMany} and {@link #warnIfTooMany} can
-     * each trigger it without double-logging.
+     * Per-read instance of the {@code sstables_per_read} guardrail, or of {@code sstables_per_range_read}
+     * for range reads. Limited to client reads on user tables, like {@link #shouldTrackSize}. Also tracks
+     * whether the diagnostic "has read N SSTables" log has already fired for this read, so
+     * {@link #failIfTooMany} and {@link #warnIfTooMany} can each trigger it without double-logging.
      */
     protected final class SSTablesPerReadGuardrail
     {
+        private final MaxThreshold guardrail = isRangeRequest() ? Guardrails.sstablesPerRangeRead : Guardrails.sstablesPerRead;
         private final boolean applies = trackWarnings && !SchemaConstants.isSystemKeyspace(metadata().keyspace);
         private boolean logged;
 
@@ -798,8 +800,8 @@ public abstract class ReadCommand extends AbstractReadQuery
             {
                 maybeLog(sstables);
                 String msg = String.format("Query %s attempted to read from %d SSTables in a single local read, " +
-                                           "but max allowed is %s; query aborted (see sstables_per_read_fail_threshold)",
-                                           toCQLString(), sstables, Guardrails.CONFIG_PROVIDER.getOrCreate(null).getSSTablesPerReadFailThreshold());
+                                           "but max allowed is %s; query aborted (see %s_fail_threshold)",
+                                           toCQLString(), sstables, guardrail.failValue(null), guardrail.name);
                 Tracing.trace(msg);
                 MessageParams.remove(ParamType.TOO_MANY_SSTABLES_WARN);
                 MessageParams.add(ParamType.TOO_MANY_SSTABLES_FAIL, sstables);
@@ -810,13 +812,13 @@ public abstract class ReadCommand extends AbstractReadQuery
         void warnIfTooMany(int sstables)
         {
             maybeLog(sstables);
-            if (applies && Guardrails.sstablesPerRead.warnsOn(sstables, null) && !fails(sstables))
+            if (applies && guardrail.warnsOn(sstables, null) && !fails(sstables))
                 MessageParams.add(ParamType.TOO_MANY_SSTABLES_WARN, sstables);
         }
 
         private boolean fails(int sstables)
         {
-            return applies && Guardrails.sstablesPerRead.failsOn(sstables, null) && clusterSupportsAbort();
+            return applies && guardrail.failsOn(sstables, null) && clusterSupportsAbort();
         }
 
         // Older coordinators drop TOO_MANY_SSTABLES_FAIL and would treat the empty response as a successful read.
@@ -828,7 +830,7 @@ public abstract class ReadCommand extends AbstractReadQuery
 
         private void maybeLog(int sstables)
         {
-            if (!logged && Guardrails.sstablesPerRead.warnsOn(sstables, null))
+            if (!logged && guardrail.warnsOn(sstables, null))
             {
                 logged = true;
                 noSpamLogger.info("The following query '{}' has read {} SSTables.", toCQLString(), sstables);

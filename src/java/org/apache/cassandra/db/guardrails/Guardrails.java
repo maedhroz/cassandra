@@ -22,6 +22,7 @@ import java.util.Collections;
 import java.util.Map;
 import java.util.Set;
 import java.util.function.Function;
+import java.util.function.ToLongFunction;
 import java.util.stream.Collectors;
 
 import javax.annotation.Nullable;
@@ -675,16 +676,20 @@ public final class Guardrails implements GuardrailsMBean
                              what, isWarning ? "warning" : "failure", threshold, value)));
 
     /**
-     * Guardrail on the number of SSTables touched by a single local read.
+     * Guardrail on the number of SSTables touched by a single-partition local read.
      */
     public static final MaxThreshold sstablesPerRead =
-    new MaxThreshold("sstables_per_read",
-                     "A single local read touching too many SSTables can consume excessive resources on the replica",
-                     state -> CONFIG_PROVIDER.getOrCreate(state).getSSTablesPerReadWarnThreshold(),
-                     state -> CONFIG_PROVIDER.getOrCreate(state).getSSTablesPerReadFailThreshold(),
-                     ((isWarning, what, value, threshold) ->
-                      format("Query %s attempted to read from %s SSTables in a single local read, which violated the %s threshold of %s",
-                             what, value, isWarning ? "warning" : "failure", threshold)));
+    sstablesPerReadThreshold("sstables_per_read",
+                             state -> CONFIG_PROVIDER.getOrCreate(state).getSSTablesPerReadWarnThreshold(),
+                             state -> CONFIG_PROVIDER.getOrCreate(state).getSSTablesPerReadFailThreshold());
+
+    /**
+     * Guardrail on the number of SSTables touched by a local range read.
+     */
+    public static final MaxThreshold sstablesPerRangeRead =
+    sstablesPerReadThreshold("sstables_per_range_read",
+                             state -> CONFIG_PROVIDER.getOrCreate(state).getSSTablesPerRangeReadWarnThreshold(),
+                             state -> CONFIG_PROVIDER.getOrCreate(state).getSSTablesPerRangeReadFailThreshold());
 
     /**
      * Guardrail on the size of a string term written to SAI index.
@@ -1853,6 +1858,24 @@ public final class Guardrails implements GuardrailsMBean
     }
 
     @Override
+    public int getSSTablesPerRangeReadWarnThreshold()
+    {
+        return DEFAULT_CONFIG.getSSTablesPerRangeReadWarnThreshold();
+    }
+
+    @Override
+    public int getSSTablesPerRangeReadFailThreshold()
+    {
+        return DEFAULT_CONFIG.getSSTablesPerRangeReadFailThreshold();
+    }
+
+    @Override
+    public void setSSTablesPerRangeReadThreshold(int warn, int fail)
+    {
+        DEFAULT_CONFIG.setSSTablesPerRangeReadThreshold(warn, fail);
+    }
+
+    @Override
     @Nullable
     public String getSaiStringTermSizeWarnThreshold()
     {
@@ -2088,6 +2111,17 @@ public final class Guardrails implements GuardrailsMBean
     public void setZstdCompressionLevelThreshold(int warn, int fail)
     {
         DEFAULT_CONFIG.setZstdCompressionLevelThreshold(warn, fail);
+    }
+
+    private static MaxThreshold sstablesPerReadThreshold(String name, ToLongFunction<ClientState> warn, ToLongFunction<ClientState> fail)
+    {
+        return new MaxThreshold(name,
+                                "A single local read touching too many SSTables can consume excessive resources on the replica",
+                                warn,
+                                fail,
+                                (isWarning, what, value, threshold) ->
+                                format("Query %s attempted to read from %s SSTables in a single local read, which violated the %s threshold of %s",
+                                       what, value, isWarning ? "warning" : "failure", threshold));
     }
 
     private static String toCSV(Set<String> values)

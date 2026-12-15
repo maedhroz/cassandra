@@ -2203,14 +2203,18 @@ drop_compact_storage_enabled: false
 # row_index_read_size_warn_threshold:
 # row_index_read_size_fail_threshold:
 
-# Guardrail on the number of SSTables touched by a single local read (per replica). A read that touches
-# more than sstables_per_read_warn_threshold SSTables logs a diagnostic message (for all reads). When
-# read_thresholds_enabled: true, client reads on user tables also warn the client above the warn threshold,
-# and are aborted before opening the remaining SSTables above sstables_per_read_fail_threshold.
-# -1 disables the corresponding threshold.
+# Guardrails on the number of SSTables touched by a single local read (per replica). The sstables_per_read
+# thresholds apply to single-partition reads, and the sstables_per_range_read thresholds apply to range reads,
+# whose count depends on the width of the token range and the compaction strategy. A read that touches more
+# SSTables than its warn threshold logs a diagnostic message (for all reads). When read_thresholds_enabled: true,
+# client reads on user tables also warn the client above the warn threshold, and are aborted before opening the
+# remaining SSTables above the fail threshold. Aborts only take effect once every node in the cluster has been
+# upgraded. -1 disables the corresponding threshold.
 # sstables_per_read_warn_threshold replaces the deprecated sstables_per_read_log_threshold.
 sstables_per_read_warn_threshold: 100
 sstables_per_read_fail_threshold: -1
+sstables_per_range_read_warn_threshold: 100
+sstables_per_range_read_fail_threshold: -1
 
 # Guardrail to warn or fail when creating more user keyspaces than threshold.
 # The two thresholds default to -1 to disable.

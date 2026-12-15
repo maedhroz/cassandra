@@ -648,6 +648,8 @@ public class Config
     @Replaces(oldName = "sstables_per_read_log_threshold", converter = Converters.IDENTITY, deprecated = true)
     public volatile int sstables_per_read_warn_threshold = 100;
     public volatile int sstables_per_read_fail_threshold = -1;
+    public volatile int sstables_per_range_read_warn_threshold = 100;
+    public volatile int sstables_per_range_read_fail_threshold = -1;
     public volatile int tombstone_warn_threshold = 1000;
     public volatile int tombstone_failure_threshold = 100000;
 

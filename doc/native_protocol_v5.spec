@@ -1462,9 +1462,12 @@ Table of Contents
                                touched more SSTables on the replica than
                                the configured guardrail allows and was
                                aborted. The threshold is
-                               sstables_per_read_fail_threshold in
-                               cassandra.yaml (disabled by default;
-                               requires read_thresholds_enabled: true).
+                               sstables_per_read_fail_threshold for
+                               single-partition reads or
+                               sstables_per_range_read_fail_threshold
+                               for range reads in cassandra.yaml (both
+                               disabled by default; require
+                               read_thresholds_enabled: true).
                              - 0x01F7  INDEX_BUILD_IN_PROGRESS: a secondary
                                index required by the query is currently
                                being rebuilt on the replica and cannot

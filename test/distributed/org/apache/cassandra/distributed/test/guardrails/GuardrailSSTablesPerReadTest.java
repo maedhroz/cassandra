@@ -82,6 +82,8 @@ public class GuardrailSSTablesPerReadTest extends TestBaseImpl
         init(cluster);
         cluster.schemaChange(format("CREATE TABLE %s.%s (k int, c int, v int, PRIMARY KEY (k, c))", KEYSPACE, TABLE));
         disableCompaction(cluster, KEYSPACE, TABLE);
+        setThresholds(100, -1);
+        setRangeThresholds(100, -1);
     }
 
     @Test
@@ -165,7 +167,7 @@ public class GuardrailSSTablesPerReadTest extends TestBaseImpl
     @Test
     public void testRangeReadWarnThreshold()
     {
-        setThresholds(5, -1);
+        setRangeThresholds(5, -1);
 
         // 6 distinct partitions, each in its own SSTable -> a full range scan touches 6 > warn (5)
         for (int i = 0; i < 6; i++)
@@ -175,14 +177,14 @@ public class GuardrailSSTablesPerReadTest extends TestBaseImpl
         assertNotNull(warnings);
         assertThat(warnings.toString()).contains("2 nodes")
                                        .contains("SSTables in a single local read")
-                                       .contains("sstables_per_read_warn_threshold");
+                                       .contains("sstables_per_range_read_warn_threshold");
         assertWarnAborts(1, 0);
     }
 
     @Test
     public void testRangeReadFailThreshold()
     {
-        setThresholds(2, 5);
+        setRangeThresholds(2, 5);
 
         // 6 distinct partitions, each in its own SSTable -> a full range scan touches 6 > fail (5)
         for (int i = 0; i < 6; i++)
@@ -192,9 +194,23 @@ public class GuardrailSSTablesPerReadTest extends TestBaseImpl
         assertNotNull("expected the range read to be aborted", abortMessage);
         assertThat(abortMessage).contains("SSTables in a single local read")
                                 .contains("aborted")
-                                .contains("sstables_per_read_fail_threshold");
+                                .contains("sstables_per_range_read_fail_threshold");
         // a failing read must not also emit a warning
         assertWarnAborts(0, 1);
+    }
+
+    @Test
+    public void testRangeReadIgnoresSinglePartitionThresholds()
+    {
+        setThresholds(2, 5);
+
+        // 6 distinct partitions, each in its own SSTable -> a full range scan touches 6, above the single-partition
+        // thresholds but below the range read warn threshold (100), with no range read fail threshold
+        for (int i = 0; i < 6; i++)
+            flushPartition(i, 1);
+
+        assertNull(clientReadAbortMessage(format("SELECT * FROM %s.%s", KEYSPACE, TABLE)));
+        assertWarnAborts(0, 0);
     }
 
     @Test
@@ -271,9 +287,17 @@ public class GuardrailSSTablesPerReadTest extends TestBaseImpl
 
     private void setThresholds(int warn, int fail)
     {
-        cluster.stream().forEach(instance ->
-            instance.acceptsOnInstance((IIsolatedExecutor.SerializableBiConsumer<Integer, Integer>)
-                                       (w, f) -> Guardrails.instance.setSSTablesPerReadThreshold(w, f)).accept(warn, fail));
+        setOnAllInstances((w, f) -> Guardrails.instance.setSSTablesPerReadThreshold(w, f), warn, fail);
+    }
+
+    private void setRangeThresholds(int warn, int fail)
+    {
+        setOnAllInstances((w, f) -> Guardrails.instance.setSSTablesPerRangeReadThreshold(w, f), warn, fail);
+    }
+
+    private void setOnAllInstances(IIsolatedExecutor.SerializableBiConsumer<Integer, Integer> setter, int warn, int fail)
+    {
+        cluster.stream().forEach(instance -> instance.acceptsOnInstance(setter).accept(warn, fail));
     }
 
     private void assertWarnAborts(int warns, int aborts)
