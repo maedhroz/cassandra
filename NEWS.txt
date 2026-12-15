@@ -130,13 +130,14 @@ Upgrading
     - sstables_per_read_log_threshold and its StorageServiceMBean JMX methods
       (get/setSSTablesPerReadLogThreshold) are deprecated in favor of the new sstables_per_read
       guardrail but keep working - the yaml key now maps to sstables_per_read_warn_threshold
-      (default 100), and the "The following query ... has read N SSTables" diagnostic log is retained
-      for all reads. Rename the key to sstables_per_read_warn_threshold to silence the startup
-      deprecation warning. Values now follow the guardrail rules: -1 now disables the log instead of
-      logging every read, other negative values are rejected, and 0 still logs every read that touches
-      at least one SSTable. This applies both in cassandra.yaml and to setSSTablesPerReadLogThreshold.
-      The deprecated threshold only maps to single-partition reads; the diagnostic log for range reads
-      now follows sstables_per_range_read_warn_threshold (default 100). See CASSANDRA-21478.
+      (default 100), and the "The following query ... has read N SSTables" diagnostic log is still
+      emitted for both client and internal reads. Rename the key to sstables_per_read_warn_threshold to
+      silence the startup deprecation warning. Values now follow the guardrail rules: -1 now disables the
+      log instead of logging every read, other negative values are rejected, and 0 still logs every read
+      that touches at least one SSTable. This applies both in cassandra.yaml and to
+      setSSTablesPerReadLogThreshold. The deprecated threshold only maps to single-partition reads; the
+      diagnostic log for range reads now follows sstables_per_range_read_warn_threshold (default 100).
+      See CASSANDRA-21478.
 
 Deprecation
 -----------

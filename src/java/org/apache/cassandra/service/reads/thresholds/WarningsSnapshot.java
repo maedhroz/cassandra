@@ -200,7 +200,7 @@ public class WarningsSnapshot
     @VisibleForTesting
     public static String tooManySSTablesReadAbortMessage(int nodes, long value, String cql)
     {
-        return String.format("%s nodes read from over %s SSTables in a single local read " +
+        return String.format("%s nodes attempted to read from up to %s SSTables in a single local read " +
                              "and aborted the query %s (see sstables_per_read_fail_threshold or sstables_per_range_read_fail_threshold)", nodes, value, cql);
     }
 
@@ -210,19 +210,19 @@ public class WarningsSnapshot
         if (this == o) return true;
         if (o == null || getClass() != o.getClass()) return false;
         WarningsSnapshot that = (WarningsSnapshot) o;
-        return Objects.equals(tombstones, that.tombstones) && Objects.equals(localReadSize, that.localReadSize) && Objects.equals(rowIndexReadSize, that.rowIndexReadSize);
+        return Objects.equals(tombstones, that.tombstones) && Objects.equals(localReadSize, that.localReadSize) && Objects.equals(rowIndexReadSize, that.rowIndexReadSize) && Objects.equals(sstablesPerRead, that.sstablesPerRead);
     }
 
     @Override
     public int hashCode()
     {
-        return Objects.hash(tombstones, localReadSize, rowIndexReadSize);
+        return Objects.hash(tombstones, localReadSize, rowIndexReadSize, sstablesPerRead);
     }
 
     @Override
     public String toString()
     {
-        return "(tombstones=" + tombstones + ", localReadSize=" + localReadSize + ", rowIndexTooLarge=" + rowIndexReadSize + ')';
+        return "(tombstones=" + tombstones + ", localReadSize=" + localReadSize + ", rowIndexTooLarge=" + rowIndexReadSize + ", sstablesPerRead=" + sstablesPerRead + ')';
     }
 
     public static final class Warnings

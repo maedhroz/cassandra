@@ -798,7 +798,7 @@ public abstract class ReadCommand extends AbstractReadQuery
         {
             if (fails(sstables))
             {
-                maybeLog(sstables);
+                log(sstables);
                 String msg = String.format("Query %s attempted to read from %d SSTables in a single local read, " +
                                            "but max allowed is %s; query aborted (see %s_fail_threshold)",
                                            toCQLString(), sstables, guardrail.failValue(null), guardrail.name);
@@ -830,7 +830,13 @@ public abstract class ReadCommand extends AbstractReadQuery
 
         private void maybeLog(int sstables)
         {
-            if (!logged && guardrail.warnsOn(sstables, null))
+            if (guardrail.warnsOn(sstables, null))
+                log(sstables);
+        }
+
+        private void log(int sstables)
+        {
+            if (!logged)
             {
                 logged = true;
                 noSpamLogger.info("The following query '{}' has read {} SSTables.", toCQLString(), sstables);
