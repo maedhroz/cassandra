@@ -99,7 +99,8 @@ New features
       read-size thresholds, it is surfaced through the read-warnings framework (read_thresholds_enabled):
       a client read that touches more than the warn threshold emits a client warning, and one that
       exceeds the fail threshold is aborted before opening the remaining SSTables, protecting the node
-      from an exorbitantly expensive local read. See CASSANDRA-21478.
+      from an exorbitantly expensive local read. On tables using the row cache, the full-partition read
+      that fills the cache on a miss is not checked. See CASSANDRA-21478.
 
 Upgrading
 ---------

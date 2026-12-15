@@ -636,10 +636,7 @@ public class SinglePartitionReadCommand extends ReadCommand implements SinglePar
                 final int rowsToCache = metadata().params.caching.rowsPerPartitionToCache();
                 final boolean enforceStrictLiveness = metadata().enforceStrictLiveness();
 
-                SinglePartitionReadCommand cacheCommand = fullPartitionRead(metadata(), nowInSec(), partitionKey());
-                if (isTrackingWarnings())
-                    cacheCommand.trackWarnings();
-                UnfilteredRowIterator iter = cacheCommand.queryMemtableAndDisk(cfs, executionController);
+                UnfilteredRowIterator iter = fullPartitionRead(metadata(), nowInSec(), partitionKey()).queryMemtableAndDisk(cfs, executionController);
                 try
                 {
                     // Use a custom iterator instead of DataLimits to avoid stopping the original iterator

@@ -121,21 +121,45 @@ public class GuardrailSSTablesPerReadTest extends TestBaseImpl
     }
 
     @Test
-    public void testRowCachePopulationFailThreshold()
+    public void testRowCacheMissNotAborted()
     {
         // A row cache miss reads the whole partition with an internal command to populate the cache.
         cluster.schemaChange(format("ALTER TABLE %s.%s WITH caching = {'keys': 'ALL', 'rows_per_partition': 'ALL'}",
                                     KEYSPACE, TABLE));
         setThresholds(2, 5);
 
-        // 6 SSTables for partition 0 -> above fail (5)
+        // 6 SSTables for partition 0 -> above fail (5), but the read that fills the cache is not checked
         flushPartition(0, 6);
-        String abortMessage = clientReadAbortMessage(format("SELECT * FROM %s.%s WHERE k = 0", KEYSPACE, TABLE));
-        assertNotNull("expected the read to be aborted", abortMessage);
-        assertThat(abortMessage).contains("SSTables in a single local read")
-                                .contains("sstables_per_read_fail_threshold");
-        assertWarnAborts(0, 1);
-        cluster.forEach(i -> assertEquals(0, (int) i.callOnInstance(() -> CacheService.instance.rowCache.size())));
+        String query = format("SELECT * FROM %s.%s WHERE k = 0", KEYSPACE, TABLE);
+        assertNull(clientReadAbortMessage(query));
+        assertWarnAborts(0, 0);
+        cluster.forEach(i -> assertEquals(1, (int) i.callOnInstance(() -> CacheService.instance.rowCache.size())));
+
+        // the next read is served from the cache
+        assertNull(clientReadAbortMessage(query));
+        assertWarnAborts(0, 0);
+        cluster.forEach(i -> assertEquals(1L, (long) i.callOnInstance(() -> Keyspace.open(KEYSPACE).getColumnFamilyStore(TABLE).metric.rowCacheHit.getCount())));
+    }
+
+    @Test
+    public void testRowCachePopulationDoesNotAbortNarrowRead()
+    {
+        setThresholds(2, 5);
+
+        // 6 SSTables for partition 0, each holding a single row, so c = 1 lives in exactly one of them
+        flushPartition(0, 6);
+        String narrowQuery = format("SELECT * FROM %s.%s WHERE k = 0 AND c = 1", KEYSPACE, TABLE);
+
+        // Without the row cache, the names filter skips SSTables whose clustering bounds exclude c = 1.
+        assertNull(clientReadAbortMessage(narrowQuery));
+        assertWarnAborts(0, 0);
+
+        // With full-partition row caching, a cache miss reads every SSTable holding the partition. That read
+        // should not count against the client's query, which only needs one SSTable.
+        cluster.schemaChange(format("ALTER TABLE %s.%s WITH caching = {'keys': 'ALL', 'rows_per_partition': 'ALL'}", KEYSPACE, TABLE));
+        assertNull("narrow read was aborted by the row cache population read", clientReadAbortMessage(narrowQuery));
+        assertNull("repeated narrow read was aborted by the row cache population read", clientReadAbortMessage(narrowQuery));
+        assertWarnAborts(0, 0);
     }
 
     @Test
