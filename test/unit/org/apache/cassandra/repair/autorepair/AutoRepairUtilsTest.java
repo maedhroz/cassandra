@@ -46,7 +46,11 @@ import org.apache.cassandra.repair.autorepair.AutoRepairUtils.CurrentRepairStatu
 import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.schema.SystemDistributedKeyspace;
 import org.apache.cassandra.service.StorageService;
+import org.apache.cassandra.tcm.ClusterMetadata;
+import org.apache.cassandra.tcm.membership.Directory;
+import org.apache.cassandra.tcm.membership.Location;
 import org.apache.cassandra.tcm.membership.NodeAddresses;
+import org.apache.cassandra.tcm.membership.NodeState;
 import org.apache.cassandra.tcm.membership.NodeVersion;
 import org.apache.cassandra.utils.CassandraVersion;
 import org.apache.cassandra.utils.FBUtilities;
@@ -504,6 +508,23 @@ public class AutoRepairUtilsTest extends CQLTester
         assertNotNull(deleteHosts);
         assertEquals(1, deleteHosts.size());
         assertTrue(deleteHosts.contains(hostId));
+    }
+
+    // Nodes upgraded from earlier versions keep their pre-upgrade host id in the directory, but auto repair keys every
+    // row by the NodeId-derived host id.
+    @Test
+    public void testBroadcastAddressResolvesNodeIdHostIdOfUpgradedNode() throws UnknownHostException
+    {
+        InetAddressAndPort upgraded = InetAddressAndPort.getByName("127.0.0.5");
+        Directory directory = ClusterMetadata.current().directory
+                                             .withNonUpgradedNode(new NodeAddresses(upgraded),
+                                                                  new Location("datacenter1", "rack1"),
+                                                                  NodeVersion.CURRENT,
+                                                                  NodeState.JOINED,
+                                                                  UUID.randomUUID());
+        UUID hostId = directory.peerId(upgraded).toUUID();
+
+        assertEquals(upgraded, AutoRepairUtils.getBroadcastAddress(directory, hostId));
     }
 
     @Test

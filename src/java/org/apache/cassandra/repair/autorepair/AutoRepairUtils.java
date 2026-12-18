@@ -662,9 +662,16 @@ public class AutoRepairUtils
     @Nullable
     private static InetAddressAndPort getBroadcastAddress(UUID hostId)
     {
-        Directory directory = ClusterMetadata.current().directory;
+        return getBroadcastAddress(ClusterMetadata.current().directory, hostId);
+    }
 
-        NodeId nodeId = directory.nodeIdFromHostId(hostId);
+    @Nullable
+    @VisibleForTesting
+    static InetAddressAndPort getBroadcastAddress(Directory directory, UUID hostId)
+    {
+        // Host ids here are derived from NodeIds. The directory's host id map holds pre-upgrade host ids for nodes
+        // upgraded from earlier versions, so it is only used for ids that are not NodeId-derived.
+        NodeId nodeId = NodeId.isValidNodeId(hostId) ? NodeId.fromUUID(hostId) : directory.nodeIdFromHostId(hostId);
         if (nodeId != null)
         {
             NodeAddresses nodeAddresses = directory.getNodeAddresses(nodeId);
@@ -1227,7 +1234,7 @@ public class AutoRepairUtils
         for (InetAddressAndPort host : hosts)
         {
             //find hostId from IP address
-            UUID hostId = ClusterMetadata.current().directory.hostId(ClusterMetadata.current().directory.peerId(host));
+            UUID hostId = StorageService.instance.getHostIdForEndpoint(host);
             hostIds.add(hostId);
             if (hostId != null)
             {
