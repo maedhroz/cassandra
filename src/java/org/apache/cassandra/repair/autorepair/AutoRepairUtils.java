@@ -94,6 +94,7 @@ import org.apache.cassandra.tcm.compatibility.TokenRingUtils;
 import org.apache.cassandra.tcm.membership.Directory;
 import org.apache.cassandra.tcm.membership.NodeAddresses;
 import org.apache.cassandra.tcm.membership.NodeId;
+import org.apache.cassandra.tcm.membership.NodeState;
 import org.apache.cassandra.transport.Dispatcher;
 import org.apache.cassandra.transport.ProtocolVersion;
 import org.apache.cassandra.transport.messages.ResultMessage;
@@ -615,6 +616,7 @@ public class AutoRepairUtils
     @VisibleForTesting
     protected static TreeSet<UUID> getHostIdsInCurrentRing(RepairType repairType, Collection<NodeAddresses> allNodesInRing)
     {
+        Directory directory = ClusterMetadata.current().directory;
         TreeSet<UUID> hostIdsInCurrentRing = new TreeSet<>();
         for (NodeAddresses node : allNodesInRing)
         {
@@ -624,18 +626,16 @@ public class AutoRepairUtils
                 logger.info("Ignore node {} because its datacenter is {}", node, nodeDC);
                 continue;
             }
-            /*
-             * Check if endpoint state exists in gossip or not. If it
-             * does not then this maybe a ghost node so ignore it
-             */
-            if (Gossiper.instance.isAlive(node.broadcastAddress))
+            // Membership comes from cluster metadata, not gossip liveness. A member that is down keeps its history, so
+            // it is not voted out of the ring and does not look freshly repaired when it comes back.
+            NodeId nodeId = directory.peerId(node.broadcastAddress);
+            if (nodeId != null && directory.peerState(nodeId) != NodeState.LEFT)
             {
-                UUID hostId = StorageService.instance.getHostIdForEndpoint(node.broadcastAddress);
-                hostIdsInCurrentRing.add(hostId);
+                hostIdsInCurrentRing.add(nodeId.toUUID());
             }
             else
             {
-                logger.warn("Node is not present in Gossip cache node {}, node data center {}", node, nodeDC);
+                logger.debug("Node {} in data center {} is not a member of the cluster", node, nodeDC);
             }
         }
         return hostIdsInCurrentRing;

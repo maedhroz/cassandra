@@ -654,10 +654,7 @@ public class AutoRepairUtilsTest extends CQLTester
     public void testMyTurnToRunRepairSkipsHostThatIsNotLive() throws UnknownHostException
     {
         InetAddressAndPort downEndpoint = InetAddressAndPort.getByName("127.0.0.6");
-        addEndpointOwningAlmostNothing(downEndpoint);
-        // Registration creates the endpoint's gossip state asynchronously, as alive.
-        await().atMost(10, TimeUnit.SECONDS).until(() -> Gossiper.instance.getEndpointStateForEndpoint(downEndpoint) != null);
-        Gossiper.instance.getEndpointStateForEndpoint(downEndpoint).markDead();
+        addDownEndpoint(downEndpoint);
         try
         {
             UUID downHostId = StorageService.instance.getHostIdForEndpoint(downEndpoint);
@@ -673,12 +670,46 @@ public class AutoRepairUtilsTest extends CQLTester
         }
     }
 
-    // The new endpoint takes the token right after this node's, so this node keeps every system_distributed partition.
-    private static void addEndpointOwningAlmostNothing(InetAddressAndPort endpoint)
+    // Adds a member that is down. It takes the token right after this node's, so this node keeps every
+    // system_distributed partition.
+    private static void addDownEndpoint(InetAddressAndPort endpoint)
     {
         ClusterMetadata metadata = ClusterMetadata.current();
         long localToken = (Long) metadata.tokenMap.tokens(metadata.myNodeId()).get(0).getTokenValue();
         ClusterMetadataTestHelper.addEndpoint(endpoint, new Murmur3Partitioner.LongToken(localToken + 1));
+        // Registration creates the endpoint's gossip state asynchronously, as alive.
+        await().atMost(10, TimeUnit.SECONDS).until(() -> Gossiper.instance.getEndpointStateForEndpoint(endpoint) != null);
+        Gossiper.instance.getEndpointStateForEndpoint(endpoint).markDead();
+    }
+
+    // A member that is down is still part of the ring. Voting its history away would make it look freshly repaired,
+    // with a new history row, when it comes back.
+    @Test
+    public void testMyTurnToRunRepairDoesNotVoteToDeleteDownMember() throws UnknownHostException
+    {
+        InetAddressAndPort downEndpoint = InetAddressAndPort.getByName("127.0.0.7");
+        addDownEndpoint(downEndpoint);
+        try
+        {
+            UUID downHostId = StorageService.instance.getHostIdForEndpoint(downEndpoint);
+            long now = System.currentTimeMillis();
+            AutoRepairUtils.insertNewRepairHistory(repairType, downHostId, now - TimeUnit.DAYS.toMillis(2), now - TimeUnit.DAYS.toMillis(2));
+            AutoRepairUtils.insertNewRepairHistory(repairType, hostId, now - TimeUnit.DAYS.toMillis(1), now - TimeUnit.DAYS.toMillis(1));
+
+            assertTrue(AutoRepairUtils.getHostIdsInCurrentRing(repairType).contains(downHostId));
+            AutoRepairUtils.myTurnToRunRepair(repairType, hostId);
+
+            UntypedResultSet result = QueryProcessor.executeInternal(String.format(
+            "SELECT delete_hosts FROM %s.%s WHERE repair_type = '%s' AND host_id = %s",
+            SchemaConstants.DISTRIBUTED_KEYSPACE_NAME, SystemDistributedKeyspace.AUTO_REPAIR_HISTORY,
+            repairType.toString(), downHostId));
+            Set<UUID> deleteHosts = result.one().getSet(COL_DELETE_HOSTS, UUIDType.instance);
+            assertTrue("A down member was voted out of the ring: " + deleteHosts, deleteHosts == null || deleteHosts.isEmpty());
+        }
+        finally
+        {
+            ClusterMetadataTestHelper.removeEndpoint(downEndpoint, true);
+        }
     }
 
     @Test
