@@ -779,15 +779,18 @@ public class AutoRepairUtils
     {
         // 0. If this repairType allows parallel replica repair, short circuit and return the host with the longest unrepair time
         AutoRepairConfig config = AutoRepairService.instance.getAutoRepairConfig();
+        List<AutoRepairHistory> candidates = currentRepairStatus.historiesWithoutOnGoingRepair
+                                             .stream()
+                                             .filter(history -> canTakeTurn(history, myId))
+                                             .collect(Collectors.toList());
         if (config.getAllowParallelReplicaRepair(repairType))
         {
-            return getHostWithLongestUnrepairTime(currentRepairStatus.historiesWithoutOnGoingRepair);
+            return getHostWithLongestUnrepairTime(candidates);
         }
 
         // 1. Sort repair histories from oldest completed to newest
-        Stream<AutoRepairHistory> finishedRepairHistories = currentRepairStatus.historiesWithoutOnGoingRepair
-                                                            .stream()
-                                                            .sorted(Comparator.comparingLong(h -> h.lastRepairFinishTime));
+        Stream<AutoRepairHistory> finishedRepairHistories = candidates.stream()
+                                                                      .sorted(Comparator.comparingLong(h -> h.lastRepairFinishTime));
 
         // 2. Optimization: Truncate repair histories after myId so we don't evaluate anything more recent as if we
         // aren't interested in anything that isn't this node.
@@ -845,6 +848,15 @@ public class AutoRepairUtils
         return finishedRepairHistories.findFirst().orElse(null);
     }
 
+
+    // A host that is not live can't take its turn, so selecting it would leave every node waiting for it.
+    private static boolean canTakeTurn(AutoRepairHistory history, UUID myId)
+    {
+        if (history.hostId.equals(myId))
+            return true;
+        InetAddressAndPort address = getBroadcastAddress(history.hostId);
+        return address != null && Gossiper.instance.isAlive(address);
+    }
 
     /**
      * @param eligibleHistory       History of node to check

@@ -24,6 +24,7 @@ import java.util.List;
 import java.util.Set;
 import java.util.TreeSet;
 import java.util.UUID;
+import java.util.concurrent.TimeUnit;
 
 import com.google.common.collect.ImmutableSet;
 
@@ -39,9 +40,12 @@ import org.apache.cassandra.cql3.UntypedResultSet;
 import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.marshal.UUIDType;
 import org.apache.cassandra.distributed.test.log.ClusterMetadataTestHelper;
+import org.apache.cassandra.dht.Murmur3Partitioner;
+import org.apache.cassandra.gms.Gossiper;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.repair.autorepair.AutoRepairConfig.RepairType;
 import org.apache.cassandra.repair.autorepair.AutoRepairUtils.AutoRepairHistory;
+import org.apache.cassandra.repair.autorepair.AutoRepairUtils.RepairTurn;
 import org.apache.cassandra.repair.autorepair.AutoRepairUtils.CurrentRepairStatus;
 import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.schema.SystemDistributedKeyspace;
@@ -63,6 +67,7 @@ import static org.apache.cassandra.repair.autorepair.AutoRepairUtils.COL_REPAIR_
 import static org.apache.cassandra.repair.autorepair.AutoRepairUtils.COL_REPAIR_PRIORITY;
 import static org.apache.cassandra.repair.autorepair.AutoRepairUtils.COL_REPAIR_START_TS;
 import static org.apache.cassandra.repair.autorepair.AutoRepairUtils.COL_REPAIR_TURN;
+import static org.awaitility.Awaitility.await;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
@@ -641,6 +646,39 @@ public class AutoRepairUtilsTest extends CQLTester
         AutoRepairUtils.insertNewRepairHistory(repairType, otherID, currentMillis, currentMillis + 100);
 
         assertEquals(AutoRepairUtils.RepairTurn.MY_TURN, AutoRepairUtils.myTurnToRunRepair(repairType, myID));
+    }
+
+    // A node that is not live can't take its turn. If its history is the oldest, the scheduler must skip it rather than
+    // wait for it, or no node repairs until that history is deleted.
+    @Test
+    public void testMyTurnToRunRepairSkipsHostThatIsNotLive() throws UnknownHostException
+    {
+        InetAddressAndPort downEndpoint = InetAddressAndPort.getByName("127.0.0.6");
+        addEndpointOwningAlmostNothing(downEndpoint);
+        // Registration creates the endpoint's gossip state asynchronously, as alive.
+        await().atMost(10, TimeUnit.SECONDS).until(() -> Gossiper.instance.getEndpointStateForEndpoint(downEndpoint) != null);
+        Gossiper.instance.getEndpointStateForEndpoint(downEndpoint).markDead();
+        try
+        {
+            UUID downHostId = StorageService.instance.getHostIdForEndpoint(downEndpoint);
+            long now = System.currentTimeMillis();
+            AutoRepairUtils.insertNewRepairHistory(repairType, downHostId, now - TimeUnit.DAYS.toMillis(2), now - TimeUnit.DAYS.toMillis(2));
+            AutoRepairUtils.insertNewRepairHistory(repairType, hostId, now - TimeUnit.DAYS.toMillis(1), now - TimeUnit.DAYS.toMillis(1));
+
+            assertEquals(RepairTurn.MY_TURN, AutoRepairUtils.myTurnToRunRepair(repairType, hostId));
+        }
+        finally
+        {
+            ClusterMetadataTestHelper.removeEndpoint(downEndpoint, true);
+        }
+    }
+
+    // The new endpoint takes the token right after this node's, so this node keeps every system_distributed partition.
+    private static void addEndpointOwningAlmostNothing(InetAddressAndPort endpoint)
+    {
+        ClusterMetadata metadata = ClusterMetadata.current();
+        long localToken = (Long) metadata.tokenMap.tokens(metadata.myNodeId()).get(0).getTokenValue();
+        ClusterMetadataTestHelper.addEndpoint(endpoint, new Murmur3Partitioner.LongToken(localToken + 1));
     }
 
     @Test
