@@ -682,6 +682,27 @@ public class AutoRepairUtilsTest extends CQLTester
         Gossiper.instance.getEndpointStateForEndpoint(endpoint).markDead();
     }
 
+    // Cluster metadata says when a node has left, so its history is deleted without waiting for votes. With two or fewer
+    // qualifying nodes, the vote could never pass.
+    @Test
+    public void testMyTurnToRunRepairDeletesHistoryOfNodeThatLeft() throws UnknownHostException
+    {
+        InetAddressAndPort leftEndpoint = InetAddressAndPort.getByName("127.0.0.8");
+        addDownEndpoint(leftEndpoint);
+        UUID leftHostId = StorageService.instance.getHostIdForEndpoint(leftEndpoint);
+        ClusterMetadataTestHelper.removeEndpoint(leftEndpoint, true);
+
+        long now = System.currentTimeMillis();
+        AutoRepairUtils.insertNewRepairHistory(repairType, leftHostId, now, now);
+        AutoRepairUtils.myTurnToRunRepair(repairType, hostId);
+
+        UntypedResultSet result = QueryProcessor.executeInternal(String.format(
+        "SELECT * FROM %s.%s WHERE repair_type = '%s' AND host_id = %s",
+        SchemaConstants.DISTRIBUTED_KEYSPACE_NAME, SystemDistributedKeyspace.AUTO_REPAIR_HISTORY,
+        repairType.toString(), leftHostId));
+        assertTrue("The history of a node that left was not deleted", result.isEmpty());
+    }
+
     // A member that is down is still part of the ring. Voting its history away would make it look freshly repaired,
     // with a new history row, when it comes back.
     @Test

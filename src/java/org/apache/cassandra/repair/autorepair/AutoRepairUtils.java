@@ -849,6 +849,13 @@ public class AutoRepairUtils
     }
 
 
+    // Cluster metadata records departures, so a host that has left needs no vote. Ids it doesn't know still do.
+    private static boolean hasLeft(UUID hostId)
+    {
+        return NodeId.isValidNodeId(hostId)
+               && ClusterMetadata.current().directory.peerState(NodeId.fromUUID(hostId)) == NodeState.LEFT;
+    }
+
     // A host that is not live can't take its turn, so selecting it would leave every node waiting for it.
     private static boolean canTakeTurn(AutoRepairHistory history, UUID myId)
     {
@@ -1001,7 +1008,12 @@ public class AutoRepairUtils
                     }
                     else if (!hostIdsInCurrentRing.contains(nodeHistory.hostId))
                     {
-                        if (nodeHistory.deleteHosts.size() > Math.max(2, hostIdsInCurrentRing.size() * 0.5))
+                        if (hasLeft(nodeHistory.hostId))
+                        {
+                            logger.info("{} has left the cluster, will delete auto repair history for repair type {}.", nodeHistory.hostId, repairType);
+                            deleteAutoRepairHistory(repairType, nodeHistory.hostId);
+                        }
+                        else if (nodeHistory.deleteHosts.size() > Math.max(2, hostIdsInCurrentRing.size() * 0.5))
                         {
                             // More than half of the groups thinks the record should be deleted
                             logger.info("{} think {} is orphan node, will delete auto repair history for repair type {}.", nodeHistory.deleteHosts, nodeHistory.hostId, repairType);
