@@ -545,6 +545,19 @@ public class AutoRepairUtilsTest extends CQLTester
     }
 
     @Test
+    public void testAddPriorityHostSkipsUnknownAddress() throws UnknownHostException
+    {
+        AutoRepairUtils.addPriorityHosts(repairType, ImmutableSet.of(localEndpoint, InetAddressAndPort.getByName("127.0.0.9")));
+
+        UntypedResultSet result = QueryProcessor.executeInternal(String.format(
+        "SELECT * FROM %s.%s WHERE repair_type = '%s'",
+        SchemaConstants.DISTRIBUTED_KEYSPACE_NAME, SystemDistributedKeyspace.AUTO_REPAIR_PRIORITY,
+        repairType.toString()));
+        assertEquals(1, result.size());
+        assertEquals(ImmutableSet.of(hostId), result.one().getSet(COL_REPAIR_PRIORITY, UUIDType.instance));
+    }
+
+    @Test
     public void testRemovePriorityStatus()
     {
         QueryProcessor.executeInternal(String.format(

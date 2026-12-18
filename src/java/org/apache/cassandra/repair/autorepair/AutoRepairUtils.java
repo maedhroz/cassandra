@@ -1235,11 +1235,13 @@ public class AutoRepairUtils
         {
             //find hostId from IP address
             UUID hostId = StorageService.instance.getHostIdForEndpoint(host);
-            hostIds.add(hostId);
-            if (hostId != null)
+            if (hostId == null)
             {
-                logger.info("Add host {} to the priority list", hostId);
+                logger.warn("Could not resolve host id for {}, not adding it to the priority list", host);
+                continue;
             }
+            hostIds.add(hostId);
+            logger.info("Add host {} to the priority list", hostId);
         }
         if (!hostIds.isEmpty())
         {
